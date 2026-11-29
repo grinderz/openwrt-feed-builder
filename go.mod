@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/spf13/cobra v1.10.2
-	github.com/ulikunitz/xz v0.5.17
+	github.com/ulikunitz/xz v0.5.18
 	gopkg.in/yaml.v3 v3.0.1
 )
 
