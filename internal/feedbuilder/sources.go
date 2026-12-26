@@ -17,8 +17,8 @@ package feedbuilder
 // "*.[ai]pk" for both.
 //   - binary     : raw binaries / archives repacked into locally built .ipk
 //                  files (handled in binary.go, not here)
-//   - sdk        : packages compiled from source with the OpenWrt SDK via an
-//                  openwrt-buildroot checkout (handled in sdk.go, not here)
+//   - sdk        : packages compiled from source with the OpenWrt SDK in Docker
+//                  (handled in sdk.go, not here)
 //
 // Each resolver only yields URLs; downloading is handled by the cache so all
 // source types share one retrying, cached fetch path.

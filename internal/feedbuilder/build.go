@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 // BuildOptions are the `build` command-line flags.
@@ -71,6 +72,53 @@ func newBuildClient(ctx context.Context, cfg *Config) (*Client, error) {
 	return client, nil
 }
 
+// Collected packages refer to files in the cache until placement. Another
+// build could replace an SDK batch or collect files still in use, even with
+// a different output directory. Closing the directory releases the lock.
+func (c *Cache) lockBuild() (*os.File, error) {
+	dir, err := os.Open(c.dir)
+	if err != nil {
+		return nil, fmt.Errorf("open cache directory: %w", err)
+	}
+
+	return tryBuildLock(dir, "cache", c.dir)
+}
+
+// A full build renames the entire feed, so lock a sibling that stays in
+// place across swaps. Removing it on unlock would let two writers lock
+// different inodes for the same output directory.
+func lockOutput(outputDir string) (*os.File, error) {
+	outputDir = filepath.Clean(outputDir)
+	parent := filepath.Dir(outputDir)
+
+	if err := os.MkdirAll(parent, dirPerm); err != nil {
+		return nil, fmt.Errorf("create output parent: %w", err)
+	}
+
+	path := filepath.Join(parent, "."+filepath.Base(outputDir)+".feedbuilder.lock")
+
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, secretPerm)
+	if err != nil {
+		return nil, fmt.Errorf("open output lock: %w", err)
+	}
+
+	return tryBuildLock(file, "output", outputDir)
+}
+
+func tryBuildLock(file *os.File, kind, path string) (*os.File, error) {
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		closeQuietly(file)
+
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("another command is using %s %q: %w", kind, path, err)
+		}
+
+		return nil, fmt.Errorf("lock %s %q: %w", kind, path, err)
+	}
+
+	return file, nil
+}
+
 // Build runs the `build` command: collect every source, route the packages
 // into the feed tree, index (and optionally sign) it, write the helpers.
 func Build(ctx context.Context, cfg *Config, opts BuildOptions) error {
@@ -84,6 +132,22 @@ func Build(ctx context.Context, cfg *Config, opts BuildOptions) error {
 		return err
 	}
 
+	cacheLock, err := cache.lockBuild()
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(cacheLock)
+
+	outputLock, err := lockOutput(cfg.OutputDir)
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(outputLock)
+
+	return buildLocked(ctx, cfg, opts, cache)
+}
+
+func buildLocked(ctx context.Context, cfg *Config, opts BuildOptions, cache *Cache) error {
 	if len(opts.Only) > 0 && opts.Full {
 		fmt.Printf("note: --only %s with --full — the rebuilt feed will contain ONLY the "+
 			"matching sources; run a full build without --only to restore the rest\n",
@@ -91,7 +155,7 @@ func Build(ctx context.Context, cfg *Config, opts BuildOptions) error {
 	}
 
 	// 1. Resolve every source to concrete package URLs and fetch them (cached).
-	collected, sourceFailures, err := collect(ctx, cfg, client, cache, opts.Only)
+	collected, sourceFailures, err := collect(ctx, cfg, cache.client, cache, opts)
 	if err != nil {
 		return err
 	}
@@ -218,9 +282,13 @@ func Build(ctx context.Context, cfg *Config, opts BuildOptions) error {
 
 // collect (step 1) fetches every source; an empty result is an error.
 func collect(
-	ctx context.Context, cfg *Config, client *Client, cache *Cache, only []string,
+	ctx context.Context, cfg *Config, client *Client, cache *Cache, opts BuildOptions,
 ) ([]collectedPkg, int, error) {
-	collected, failures := collectPackages(ctx, cfg, client, cache, only)
+	collected, failures, sdkFailures := collectPackages(ctx, cfg, client, cache, opts.Only)
+	if opts.Full && sdkFailures > 0 {
+		return nil, failures, fmt.Errorf("%w: %d SDK source(s) failed, keeping the previous feed", errSDKSource, sdkFailures)
+	}
+
 	if len(collected) > 0 {
 		return collected, failures, nil
 	}

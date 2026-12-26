@@ -17,26 +17,35 @@ jobs:
   # between releases, the pin keeps CI and the workstations on the same ruleset
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
-      SHELLCHECK_VERSION: 0.11.0
+      # Renovate updates the version and the Linux x86_64 archive checksum together.
+      SHELLCHECK_VERSION: 0.12.0
+      SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: golangci-lint
         run: make lint.golangci
 
-      - name: install shellcheck
+      - name: Install ShellCheck
+        working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
-            | sudo tar -xJ --strip-components=1 -C /usr/local/bin "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
-          shellcheck --version
+          release="shellcheck-v${SHELLCHECK_VERSION}"
+          archive="$release.linux.x86_64.tar.xz"
+          curl -fsSLo "$archive" "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/$archive"
+          echo "$SHELLCHECK_SHA256  $archive" | sha256sum --check --strict
+          tar -xJf "$archive" "$release/shellcheck"
+          echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
 
       - name: shellcheck
         run: make lint.shellcheck
@@ -54,12 +63,15 @@ jobs:
       - name: pre-commit
         run: make lint.pre-commit
 
-  # the runner has no usign / apk-tools v3: those tests skip themselves,
-  # test-alpine runs them
+  # The usign round trip runs wherever usign is installed. The Alpine
+  # job below covers apk-tools v3 and shellcheck.
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@v7
         with:
@@ -81,8 +93,11 @@ jobs:
   # the add.sh tests run here
   test-alpine:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: test in the alpine golang image
         run: make test.docker.alpine

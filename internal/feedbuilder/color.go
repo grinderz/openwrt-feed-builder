@@ -13,51 +13,25 @@ package feedbuilder
 import (
 	"fmt"
 	"os"
-	"strings"
+
+	"github.com/grinderz/go-libs/libterm"
 )
 
-// ANSI codes used for the little colour this tool needs.
-const (
-	codeBold   = "1"
-	codeDim    = "2"
-	codeRed    = "31"
-	codeGreen  = "32"
-	codeYellow = "33"
-	codeCyan   = "36"
-)
-
-var colorEnabled bool //nolint:gochecknoglobals // one terminal per process
+var termStyle libterm.Style //nolint:gochecknoglobals // one terminal per process
 
 // SetColor fixes whether output is coloured.
-func SetColor(on bool) { colorEnabled = on }
+func SetColor(on bool) { termStyle = libterm.New(on) }
 
-// AutoColor is the default: colour when a terminal is attached and nobody
-// opted out through the usual environment variables.
-func AutoColor() bool {
-	if os.Getenv("NO_COLOR") != "" || strings.EqualFold(os.Getenv("TERM"), "dumb") {
-		return false
-	}
-
-	fi, err := os.Stdout.Stat()
-
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
-}
-
-func paint(code, text string) string {
-	if !colorEnabled || text == "" {
-		return text
-	}
-
-	return "\x1b[" + code + "m" + text + "\x1b[0m"
-}
+// AutoColor follows stdout and the terminal environment.
+func AutoColor() bool { return libterm.AutoColor() }
 
 // Bold, Dim, Red, Green, Yellow and Cyan wrap text in one ANSI style.
-func Bold(text string) string   { return paint(codeBold, text) }
-func Dim(text string) string    { return paint(codeDim, text) }
-func Red(text string) string    { return paint(codeRed, text) }
-func Green(text string) string  { return paint(codeGreen, text) }
-func Yellow(text string) string { return paint(codeYellow, text) }
-func Cyan(text string) string   { return paint(codeCyan, text) }
+func Bold(text string) string   { return termStyle.Bold(text) }
+func Dim(text string) string    { return termStyle.Dim(text) }
+func Red(text string) string    { return termStyle.Red(text) }
+func Green(text string) string  { return termStyle.Green(text) }
+func Yellow(text string) string { return termStyle.Yellow(text) }
+func Cyan(text string) string   { return termStyle.Cyan(text) }
 
 // Fail is the error label.
 func Fail() string { return Red("ERROR:") }

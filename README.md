@@ -7,33 +7,21 @@ for 25.12 and newer, several branches side by side in one tree (see
 source) are repacked into locally built packages — e.g. the mihomo binary
 gunzipped to `/opt/clash/bin/clash` with mode 0755 — so plain files from the
 internet install like regular packages, both via the ImageBuilder and via an
-ASU server. A `type: sdk` source compiles packages from source with the
-OpenWrt SDK through an [openwrt-buildroot](../openwrt-buildroot) checkout —
-for things nobody ships as binaries, like the AmneziaWG kernel module. See
-`config.example.yaml`.
-
-The sdk source drives the buildroot's `make pkg.build` (or `pkg.sdk.build`
-with `builder: src` for a src-built SDK): all sdk sources sharing a buildroot,
-SDK flavor and release × target are batched into one docker container run,
-the SDK workdir persists in a named volume between runs and compiles go
-through ccache, so a warm rebuild takes seconds-to-minutes instead of the
-~half-hour cold start. Requires docker and GNU make ≥ 4.4 on the build host.
-
-Built packages route like the official mirror: kmods (exact kernel dependency)
-go under their release's `<release>/targets/<t>/<st>/kmods/<kernel>/`, plain
-userspace into the branch-wide `packages-<branch>/<arch>/` feed shared by all
-point releases; `release_bound: true` on a source pins its userspace to the
-built release too (for tools that must ship in lockstep with their kmod).
+ASU server. A [`type: sdk` source](#compile-packages-with-the-openwrt-sdk)
+builds packages from source in Docker, including kernel modules for which
+upstream provides no matching binary.
 
 ## Build
 
 ```sh
 make build     # go build -> ./openwrt-feed-builder
 make test              # gotestsum, -race (ARGS=... for go test flags)
+make test.config       # check XDG settings and publish with stubbed commands
+make test.checks       # check Git and coverage error handling
 make test.repeat       # every test twice in one process, shuffled order
 make test.coverage     # + artifacts/coverage.{out,html}, GO_TEST_COVERAGE_THRESHOLD
 make test.docker       # the same in a golang image (test.docker.coverage, ...)
-make test.docker.alpine  # musl image with apk-tools + shellcheck: nothing skipped
+make test.docker.alpine  # musl image with apk-tools + shellcheck
 make lint      # golangci-lint + shellcheck + .gitattributes check + pre-commit hooks (incl. gitleaks)
 make lint.fix  # golangci-lint --fix
 make go.format # golines + gofumpt + goimports + gci
@@ -49,7 +37,9 @@ when shellcheck is installed.
 
 CI (`.github/workflows/ci.yml`) runs the linters, `make test.coverage` on the
 runner and `make test.docker.alpine`, where the apk-tools and shellcheck tests
-run too. Renovate (`renovate.json`) bumps the go.mod requires, the actions, the
+run too. When usign is installed, `make test` also signs a temporary package
+index using a staged test key, verifies it and checks for changes to the index.
+The default CI images do not install usign. Renovate (`renovate.json`) bumps the go.mod requires, the actions, the
 pre-commit hook revs and the tool pins of the Makefile (golangci-lint,
 gotestsum, pre-commit, the alpine of the musl test image); the `go` directive
 is bumped by hand, `test.docker` takes its golang image tag from it.
@@ -99,8 +89,8 @@ loses its `<release>/` dir (and `packages-<branch>/` once the branch has no
 release left); packages no longer produced by any source stay until a
 `--full` build rebuilds the tree from scratch (staged + atomically swapped).
 Cached downloads are validated against the metadata the source exposes and
-re-fetched on mismatch. `--only` limits the run to matching sources;
-combined with the incremental default the rest of the feed stays as-is.
+re-fetched on mismatch. `--only` selects which sources contribute to the
+feed. With the incremental default the rest of the feed stays as-is.
 `--reindex` regenerates the index of every feed dir, not just the touched
 ones — use after an index-format change.
 
@@ -110,7 +100,8 @@ verbatim from the `openwrt-24.10` branch as `scripts/ipkg-make-index.sh`; the
 builder shims its `mkhash` / GNU `stat` host-tool dependencies, so it runs on
 macOS too): `build --index-script scripts/ipkg-make-index.sh` builds the tree
 with the official script instead, and `indexdiff` regenerates every index
-both ways in memory and prints a unified diff per feed dir (disk untouched).
+both ways and prints a unified diff per feed dir. It uses the system temporary
+directory for the comparison. A custom script must leave the feed tree untouched.
 Expected deviations of the script: control fields pass through unstripped
 (`Source*`, `Maintainer` — the native indexer drops them because opkg's
 prefix-matching parser corrupts its package blob on `SourceName` /
@@ -127,7 +118,25 @@ How a cached download / build is considered up to date, per source type:
 | `ipk`        | file exists in the cache (URL is the key; no upstream metadata)         |
 | `html`       | file exists in the cache (URL is the key; no upstream metadata)         |
 | `binary`     | asset cached by URL; the .ipk/.apk is rebuilt deterministically         |
-| `sdk`        | completed-build marker per source × SDK flavor × release × target       |
+| `sdk`        | completed package count per source settings, image, release and target  |
+
+One `build` at a time can use a given `cache_dir`. Both `build` (including
+`--reindex`) and `sign` lock `output_dir` exclusively. A command that
+encounters a busy lock exits immediately. A build holds both locks from
+collection through cache cleanup. Signing takes the output lock before
+looking for indexes and holds it until it finishes writing the signatures,
+public key copies and install scripts.
+The empty `.<output-name>.feedbuilder.lock` beside the output directory
+stays in place across full tree replacements. Leave the file there.
+For parallel builds use separate cache and output directories.
+
+Readers (including `indexdiff` and `verify`), `make publish` and `make fetch`
+do not take these locks. Wait for all writes to finish before reading or
+copying a feed. Keep the source unchanged until the command finishes,
+including the whole interval from verification through the end of rsync
+for `make publish`. Keep other writers away from the destination during
+rsync. Run `make fetch` only after the remote build finishes, then wait
+for rsync to finish before reading, building or signing the local feed.
 
 Everything re-fetches/rebuilds with `--refresh`. Placed feed files are compared
 by SHA256 against the routed package, so an unchanged package never touches its
@@ -152,16 +161,146 @@ configured. Only file names the builder itself creates are touched.
 
 See `config.example.yaml` for the config format.
 
+## Compile packages with the OpenWrt SDK
+
+Copy the AmneziaWG example from `config.example.yaml` into your config,
+enable it and check that its releases appear under `layout.version`.
+
+```sh
+./openwrt-feed-builder -c config.yaml build --only sdk
+./openwrt-feed-builder -c config.yaml build --only sdk --refresh
+```
+
+By default the builder pulls
+`quay.io/openwrt/sdk:<target>-<subtarget>-v<release>` for each combination
+of `releases` and `targets`. Omit them to use `layout.version` and the global
+targets. When present, each must be a nonempty list, even for one value.
+Specify full target/subtarget pairs for SDK builds. Docker runs
+Make inside the container.
+
+For a patched kernel or custom vermagic, prepare a matching Docker image
+on the build host first. Set `image` to its local name and select one release
+and target per source. Even for a custom branch, `releases` identifies the
+point release that receives the packages. The image must provide a writable
+OpenWrt SDK in `/builder`, Bash, and an unprivileged build user. Feed Builder
+uses the local image without pulling it. This example assumes the package
+is defined in `sdk-packages/example/Makefile` and the feed carries 24.10.7.
+
+```yaml
+sources:
+  - type: sdk
+    name: example
+    image: local/openwrt-sdk:mediatek-filogic-patched
+    releases: ["24.10.7"]
+    targets: ["mediatek/filogic"]
+    local_packages: ./sdk-packages
+    packages: [example]
+```
+
+`local_packages` resolves relative to the YAML file on the build host.
+For each requested package, a matching subdirectory is mounted read-only
+under `/builder/package/`. Other packages come from SDK feeds. Sources with
+the same image, release, target/subtarget and local package directory share a
+container run. Their `feeds` lines and `packages` lists are merged, so use
+distinct feed names. Each source applies its own `include` and `exclude` globs.
+With the default filters, each requested package must produce at least one
+matching package or subpackage. The longest requested prefix in the group
+wins, so `tools-extra` counts for `tools` when both `tool` and `tools` are
+requested. Explicit `include` globs can select other outputs.
+
+A cache miss or `--refresh` rebuilds the entire group, including when
+`--only` selects one member. This keeps the same feeds and dependencies
+and lets the next unfiltered build reuse the update. Only the selected
+members contribute packages to this run's feed. The previous cache stays
+intact until every member succeeds.
+
+The SDK and ccache persist in Docker volumes named `openwrt-feed-sdk-*`,
+separate from the completed package cache. A container of the same name
+guards its volume against concurrent builds until the packages are copied.
+A new image ID, changed feeds or different local mounts select a fresh volume.
+Use `--refresh` after rebuilding a tag, editing a local package or changing a
+remote feed's contents. A full rebuild exits with an error and keeps the
+previous feed if any selected SDK source fails.
+
+Built packages route like the official mirror: kmods (exact kernel dependency)
+go under their release's `<release>/targets/<t>/<st>/kmods/<kernel>/`, plain
+userspace into the branch-wide `packages-<branch>/<arch>/` feed shared by all
+point releases. `release_bound: true` on a source pins its userspace to the
+built release too (for tools that must ship in lockstep with their kmod).
+
+### Recovering an interrupted SDK build
+
+After a forced exit such as SIGKILL, a container can keep the SDK name
+reserved. Pause builds on this Docker host and wait for any package copies
+to finish. A stopped container may still be the source of a copy. Use the
+exact `openwrt-feed-sdk-…` name printed with the failed run or shown below.
+
+```sh
+docker container ls -a --filter name=openwrt-feed-sdk- --format '{{.Names}} {{.Status}}'
+docker volume ls --filter name=openwrt-feed-sdk-
+name='REPLACE_WITH_EXACT_SDK_NAME'
+docker container inspect "$name"
+```
+
+Only if the container belongs to the interrupted build and its status is
+`exited`, run `docker container rm "$name"`. Leave active containers alone.
+Removing the container retains the named volume for the next build.
+
+To reclaim disk space, inspect the volume and check that Docker lists
+its exact name among unused volumes.
+
+```sh
+docker volume inspect "$name"
+docker volume ls --filter dangling=true --format '{{.Name}}' | grep -Fx "$name"
+```
+
+If both checks succeed and the SDK is obsolete, `docker volume rm "$name"`
+removes that volume, including its checkout and compiler cache.
+
 ## Build cycle (Makefile)
 
-Deploy/publish plumbing lives in the `Makefile`; destinations come from
-`~/.config/openwrt-feed-builder/config.mk` (the dotfiles repo renders it) or a
-repo-local `local.mk` (gitignored, see `local.mk.example`). `config.yaml` in
-the checkout is a copy of `~/.config/openwrt-feed-builder/config.yaml`,
-refreshed by make whenever that one is newer — the tool resolves its `./`
-paths from the config's directory and `make deploy` ships the copy to the
-build host; edit the dotfiles template, not the copy. Without the XDG file a
-hand-kept `config.yaml` works as before.
+Run `make help` to list the targets. `make verify` checks the generated
+feed signatures. Use `make test.config` to test configuration handling with
+synthetic files. To preview the command without running the script, use
+`make -n test.config`.
+
+Make reads `config.mk` and `config.yaml` from
+`${XDG_CONFIG_HOME:-$HOME/.config}/openwrt-feed-builder/`. To use another
+directory, set `XDG_FEED_BUILDER`. Start with `local.mk.example` for the
+deployment and publication destinations and `config.example.yaml` for the
+feed. Optionally link the XDG directory to `~/sync/openwrt/feed-builder/`
+on trusted workstations. Keep private signing keys outside the shared folder.
+
+Before switching configurations, save any checkout copies of `local.mk` and
+`config.yaml`. Make reads `local.mk` after the workstation settings regardless
+of its age. Check `make -n deploy.diff` and `make -n publish.diff` with your
+usual overrides. Read the actual destination in the final rsync command.
+Earlier checks also print example addresses in dry runs. A destination of
+`/` or an empty string means you still need to set it.
+
+Choose a nonempty directory path without whitespace. Before deployment,
+compare the checkout YAML with the selected source. A newer checkout copy
+wins even after you switch directories. Keep a working checkout copy because
+deployment uses `rsync --delete`.
+
+Edit the synced YAML when using a managed configuration. Make refreshes the
+checkout copy of `config.yaml` when the source is newer, so local edits can
+be overwritten. This also happens before `make deploy.diff`, which previews
+the transfer over rsync. Use `make -n deploy.diff` to print the planned
+commands without copying the YAML or contacting the host.
+`make deploy` sends the checkout copy to the build host.
+Without the XDG files, keep your own `config.yaml` and `local.mk`.
+
+The builder resolves relative output, cache and signing key paths from the
+directory of the YAML path passed to `-c`. With the default copy this is the
+checkout. For example, `make feed FEED_CONFIG=/srv/feeds/config.yaml` resolves
+`output_dir: ./output/releases` to `/srv/feeds/output/releases`.
+
+Make reads `PUBLISH_SRC` separately for verification, fetching and publishing.
+Use the same path relative to the checkout on both hosts, without a trailing
+slash. `make fetch` appends it to both checkout roots. In the example above,
+`PUBLISH_SRC := output/releases` works if `/srv/feeds` is the checkout root
+or the checkout's `output/` links to `/srv/feeds/output/`.
 
 ```sh
 make feed           # build the feed (FEED_ARGS="--full --sign --only sdk" for flags)
@@ -176,7 +315,9 @@ make fetch          # pull the generated output/releases/ <- DEPLOY_DEST; fetch.
 make publish        # push output/releases/ -> PUBLISH_DEST (web server); publish.diff = dry run
 ```
 
-Building on this machine (the keys are here, so the build can sign right away):
+### Build and sign on one host
+
+Run these commands on a host with access to the signing keys.
 
 ```sh
 make feed FEED_ARGS="--sign"   # build + sign (or: make feed && make sign)
@@ -187,25 +328,30 @@ make howto                     # the commands / feed lines for the routers
 ```
 
 Needs usign (24.10 signing), apk-tools >= 3 (25.12 indexes and signing),
-fakeroot (`binary` sources as .apk), upx (sources with `upx:`) and go; docker
-and GNU make >= 4.4 only for `sdk` sources.
+fakeroot (`binary` sources as .apk), upx (sources with `upx:`) and Go.
+Only `sdk` sources require Docker.
 
-When sdk sources compile on a separate build host:
+### Build remotely and sign on a separate host
+
+Preview the transfer with `make deploy.diff`. Replace the build host and
+checkout path in the SSH command with the configured destination.
 
 ```sh
 make deploy                                  # code + config to the build host
-ssh <host> 'cd .../openwrt-feed-builder && go run ./cmd/openwrt-feed-builder build'
+ssh build-example 'cd /srv/src/openwrt-feed-builder && go run ./cmd/openwrt-feed-builder build'
 make fetch                                   # unsigned feed (output/releases/ only) back here
 make sign                                    # sign it with the local keys
 make verify
 make publish                                 # feed to the web server
 ```
 
-`make deploy` never sends `keys/` — the usign and apk secrets stay on this
-machine; the build host produces an unsigned tree and `sign` runs here after
-`fetch`.
-The host's `.cache/`, `output/` and `keys/` are protected from `--delete`;
-`local.mk` and `config.yaml` sync with the laptop copies winning.
+`make deploy` excludes `keys/`. Keep private signing keys on the signing
+host. The remote build produces an unsigned tree that `make fetch` retrieves
+for local signing. The build host's `.cache/`, `output/` and `keys/` are
+protected from `--delete`. Deployment compares file contents by checksum
+and updates `local.mk` and `config.yaml` even if their sizes and timestamps
+are unchanged. A missing file in the sending checkout leaves the
+corresponding build host copy in place.
 
 The feed tree is `output/releases/` (`output_dir`; `PUBLISH_SRC` in the
 Makefile names the same path). `output/` and `.cache/` may be symlinks to a
@@ -214,10 +360,27 @@ directory — `build --full` swaps it by renaming next to it, and `publish`
 would send a link instead of the tree. Its name is the one the feed gets
 under `PUBLISH_DEST`.
 
-A checkout from before this layout kept the tree in `./releases`. Move it
-once, here and on the build host: `mkdir output && mv releases output/`. To
-stay on the old layout instead, set `output_dir: ./releases` in `config.yaml`
-and `PUBLISH_SRC := releases` in `local.mk`.
+### Moving an existing feed
+
+To keep the old layout, use `output_dir: ./releases` in `config.yaml` and
+`PUBLISH_SRC := releases` in `local.mk` on both hosts.
+
+To adopt the default layout, pause builds, signing, fetches and publication.
+Check where `output/` points before moving anything. From each checkout
+that still has the old tree, run this once, locally and on the build host.
+Deployment excludes both trees.
+
+```sh
+test -d releases && test ! -L releases &&
+    mkdir -p output &&
+    test ! -e output/releases && test ! -L output/releases &&
+    mv releases output/
+```
+
+If a check fails, stop and inspect both paths. Keep existing trees separate
+until you have compared their contents. Once both trees are in place, use
+`output_dir: ./output/releases` and `PUBLISH_SRC := output/releases` on both hosts.
+Review `make fetch.diff` before `make fetch`, which uses `--delete`.
 
 ## Signing (usign)
 
@@ -309,7 +472,7 @@ Package metadata is read natively; writing ADB shells out to apk-tools v3
 
 Get it from Arch `pacman -S apk-tools`, Alpine ≥ 3.23, or use an OpenWrt 25.12
 SDK's `staging_dir/host/bin/apk`. On the build host that means apk-tools +
-fakeroot next to docker; the laptop that signs needs apk-tools too.
+fakeroot alongside Docker. The signing host also needs apk-tools.
 
 apk signs with an ECDSA P-256 key, not usign:
 
@@ -351,7 +514,8 @@ internal/feedbuilder/              # all logic (package feedbuilder)
 | `config.go`      | YAML config load + validate            |
 | `sources.go`     | resolve sources to .ipk/.apk URLs      |
 | `binary.go`      | type binary: repack raw files as .ipk/.apk |
-| `sdk.go`         | type sdk: build from source (buildroot)|
+| `sdk.go`         | SDK batch planning and package cache   |
+| `sdk_docker.go`  | SDK container execution and cleanup    |
 | `download.go`    | retrying HTTP client + on-disk cache   |
 | `ipk.go`         | ar/tar parsing of .ipk + control       |
 | `index.go`       | Packages/Packages.gz + index.json + usign signing |
@@ -386,7 +550,6 @@ internal/feedbuilder/              # all logic (package feedbuilder)
   fields it needs.
 - `control.tar.{gz,xz}` and uncompressed `control.tar` are all decompressed
   (xz via `github.com/ulikunitz/xz`, a pure-Go reader).
-- sdk sources write their merged feeds-extra file into the buildroot under
-  `<artifacts_dir>/feedbuilder/` (cleaned there with `make pkg.clean.feedbuilder`)
-  and read build output from `<artifacts_dir>/pkg/<release>/tmp`;
-  `artifacts_dir` defaults to `artifacts`.
+- SDK sources pass merged feeds on stdin and use `docker cp` to collect
+  packages in a temporary directory under `cache_dir`. The builder removes
+  the container on completion, including after a failed compile.

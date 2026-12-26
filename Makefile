@@ -4,12 +4,19 @@ MAKEFLAGS += --warn-undefined-variables
 .SHELLFLAGS := -o errtrace -o pipefail -o noclobber -o errexit -o nounset -c
 SHELL := bash
 
-# host config: ~/.config/openwrt-feed-builder/config.mk (dotfiles renders
-# DEPLOY_DEST / PUBLISH_DEST from [data.openwrt] in its private toml),
-# overridden by a repo-local local.mk (gitignored, see local.mk.example).
-# CLI variables still win over both
+# config.mk provides the workstation defaults for DEPLOY_DEST and PUBLISH_DEST.
+# local.mk can override the defaults. CLI variables take precedence.
 XDG_CONFIG_HOME ?= $(HOME)/.config
--include $(XDG_CONFIG_HOME)/openwrt-feed-builder/config.mk
+XDG_FEED_BUILDER ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/openwrt-feed-builder
+# Make splits include paths and prerequisites on whitespace. Refuse to
+# silently use a stale checkout copy when the XDG path cannot be read.
+ifeq ($(strip $(XDG_FEED_BUILDER)),)
+$(error XDG_FEED_BUILDER must not be empty)
+endif
+ifneq ($(words x$(XDG_FEED_BUILDER)x),1)
+$(error XDG_FEED_BUILDER must not contain whitespace (check XDG_CONFIG_HOME and HOME))
+endif
+-include $(XDG_FEED_BUILDER)/config.mk
 -include local.mk
 
 FEEDBUILDER := go run ./cmd/openwrt-feed-builder
@@ -18,7 +25,7 @@ FEEDBUILDER := go run ./cmd/openwrt-feed-builder
 # $(1): variable name, $(2): example value
 define Check/Dest
 	@if [ -z "$($(1))" ]; then
-		echo " - $(1) not set, add to ~/.config/openwrt-feed-builder/config.mk or local.mk:"
+		echo " - $(1) not set, add to $(XDG_FEED_BUILDER)/config.mk or local.mk:"
 		echo "   $(1) := $(2)"
 		exit 1
 	fi
@@ -89,31 +96,50 @@ GO_DOCKER_BUILD_CACHE_VOLUME ?= go-build-cache
 $(ARTIFACTS_DIR):
 	mkdir -p $@
 
+.PHONY: test.checks
+test.checks: ## Test the Git attribute and coverage checks
+	scripts/test-checks.sh "$(MAKE_COMMAND)"
+
 .PHONY: test
-test: ## Run tests (gotestsum, -race)
+test: test.checks test.config ## Run tests (gotestsum, -race)
 	$(GO_TEST_CMD) -v -race $(GO_TEST_TAGS_FLAG) $(ARGS) $(GO_MOD_ID)/...
+
+.PHONY: test.config
+test.config: ## Check XDG settings and the checkout copy using synthetic data
+	scripts/test-config.sh "$(MAKE_COMMAND)"
 
 # runs every test N times in one process and in a shuffled order: state that
 # leaks between runs only shows up on the second pass, and order dependence
 # only in a different order, both stay invisible to a plain make test
 .PHONY: test.repeat
-test.repeat: override ARGS := -count=$(GO_TEST_REPEAT_COUNT) -shuffle=$(GO_TEST_SHUFFLE) $(ARGS)
-test.repeat: test ## Run tests GO_TEST_REPEAT_COUNT times in one process, shuffled
+# Each suite has its own recipe so a combined invocation runs both.
+test.repeat: test.checks test.config ## Run tests GO_TEST_REPEAT_COUNT times in one process, shuffled
+	$(GO_TEST_CMD) -v -race -count=$(GO_TEST_REPEAT_COUNT) -shuffle=$(GO_TEST_SHUFFLE) $(GO_TEST_TAGS_FLAG) $(ARGS) $(GO_MOD_ID)/...
 
-# override: a command line GO_TEST_TAGS= or ARGS= extends these instead of
-# replacing them, otherwise the coverage tag or the coverprofile flag is lost
 .PHONY: test.coverage
+# Keep the coverage tag when callers supply GO_TEST_TAGS on the command line.
 test.coverage: override GO_TEST_TAGS := coverage $(GO_TEST_TAGS)
-test.coverage: override ARGS := -coverpkg=$(GO_MOD_ID)/... -covermode=atomic -coverprofile=$(ARTIFACTS_DIR)/coverage.out.tmp $(ARGS)
-test.coverage: $(ARTIFACTS_DIR) test ## Run tests with coverage report (GO_TEST_COVERAGE_THRESHOLD)
+test.coverage: test.checks test.config | $(ARTIFACTS_DIR) ## Run tests with coverage and check GO_TEST_COVERAGE_THRESHOLD
+	# ARGS can redirect -coverprofile. Never check a previous run.
+	rm -f -- "$(ARTIFACTS_DIR)/coverage.out.tmp"
+	$(GO_TEST_CMD) -v -race $(GO_TEST_TAGS_FLAG) -coverpkg=$(GO_MOD_ID)/... \
+		-covermode=atomic -coverprofile=$(ARTIFACTS_DIR)/coverage.out.tmp $(ARGS) $(GO_MOD_ID)/...
+	if [[ ! -s "$(ARTIFACTS_DIR)/coverage.out.tmp" ]]; then
+		echo "Missing coverage profile $(ARTIFACTS_DIR)/coverage.out.tmp (check ARGS)" >&2
+		exit 1
+	fi
 	grep -vE "$(GO_TEST_COVERAGE_EXCLUDE)" $(ARTIFACTS_DIR)/coverage.out.tmp >| $(ARTIFACTS_DIR)/coverage.out
 	go tool cover -html=$(ARTIFACTS_DIR)/coverage.out -o $(ARTIFACTS_DIR)/coverage.html
 	go tool cover -func=$(ARTIFACTS_DIR)/coverage.out
-	./scripts/check-coverage.sh $(ARTIFACTS_DIR)/coverage.out $(GO_TEST_COVERAGE_THRESHOLD)
+	./scripts/check-coverage.sh $(ARTIFACTS_DIR)/coverage.out "$(GO_TEST_COVERAGE_THRESHOLD)"
 
-# $(1): make target to run inside the container. ARGS and GO_TEST_TAGS go in
-# as env vars, not command line overrides: an override would replace the
-# target-specific values of test.coverage.
+# Export the host's final settings, including XDG defaults. Pass them as
+# command-line variables to the inner make so local.mk cannot append twice.
+DOCKER_TEST_VARS := ARGS GO_TEST_TAGS GO_TEST_REPEAT_COUNT GO_TEST_SHUFFLE \
+	GO_TEST_COVERAGE_THRESHOLD GO_TEST_COVERAGE_EXCLUDE
+export $(DOCKER_TEST_VARS)
+
+# $(1): make target to run inside the container.
 # Signals: sh defers a trap while a foreground command runs, so make runs in
 # the background and wait picks the ctrl-c or job cancel up at once, the trap
 # then forwards it to every process of the container. --init keeps a real
@@ -121,6 +147,7 @@ test.coverage: $(ARTIFACTS_DIR) test ## Run tests with coverage report (GO_TEST_
 define go-docker-run
 	docker run -t --rm --init \
 		-e GOPROXY \
+		$(addprefix -e ,$(DOCKER_TEST_VARS)) \
 		-v "$$(pwd)":/app \
 		-v $(GO_DOCKER_MOD_CACHE_VOLUME):/go/pkg/mod \
 		-v $(GO_DOCKER_BUILD_CACHE_VOLUME):/root/.cache/go-build \
@@ -129,7 +156,8 @@ define go-docker-run
 		sh -c '$(GO_DOCKER_SETUP_CMD) || exit; \
 			trap "chown -R $(shell id -u):$(shell id -g) $(ARTIFACTS_DIR) 2>/dev/null || :" EXIT; \
 			trap "kill -s INT -- -1" INT; trap "kill -s TERM -- -1" TERM; \
-			ARGS="$(ARGS)" GO_TEST_TAGS="$(GO_TEST_TAGS)" make $(1) & wait $$!; st=$$?; wait; exit $$st'
+			make $(1) $(foreach v,$(DOCKER_TEST_VARS),$(v)="$$$(v)") & \
+			wait $$!; st=$$?; wait; exit $$st'
 endef
 
 .PHONY: test.docker
@@ -139,22 +167,26 @@ test.docker: ## Run tests in a golang image, ARGS= passes go test args
 test.docker.%: ## Run make test.$* in a golang image, e.g. test.docker.coverage
 	$(call go-docker-run,test.$*)
 
+# Do not read local.mk a second time in a recursive Alpine make.
+test.docker.alpine test.docker.alpine.%: override GO_DOCKER_IMAGE = $(GO_DOCKER_ALPINE_IMAGE)
+test.docker.alpine test.docker.alpine.%: override GO_DOCKER_SETUP_CMD = $(GO_DOCKER_ALPINE_SETUP_CMD)
+
 .PHONY: test.docker.alpine
 test.docker.alpine: ## Run tests in the alpine (musl) golang image
-	@$(MAKE) test.docker GO_DOCKER_IMAGE="$(GO_DOCKER_ALPINE_IMAGE)" GO_DOCKER_SETUP_CMD="$(GO_DOCKER_ALPINE_SETUP_CMD)"
+	$(call go-docker-run,test)
 
 test.docker.alpine.%: ## Run make test.$* in the alpine (musl) golang image, e.g. test.docker.alpine.coverage
-	@$(MAKE) test.docker.$* GO_DOCKER_IMAGE="$(GO_DOCKER_ALPINE_IMAGE)" GO_DOCKER_SETUP_CMD="$(GO_DOCKER_ALPINE_SETUP_CMD)"
+	$(call go-docker-run,test.$*)
 
 
 ##@ Lint Targets
 
 
 # pinned; `go run` fetches the exact version on demand
-GO_GOLANGCI_LINT_VERSION ?= 2.15.0
+GO_GOLANGCI_LINT_VERSION ?= 2.16.0
 GO_GOLANGCI_LINT_CMD ?= go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v$(GO_GOLANGCI_LINT_VERSION)
 GO_GOLANGCI_LINT_TIMEOUT ?= 10m
-PRE_COMMIT_VERSION ?= 4.7.0
+PRE_COMMIT_VERSION ?= 4.7
 PRE_COMMIT ?= uvx pre-commit@$(PRE_COMMIT_VERSION)
 # scripts/ipkg-make-index.sh is vendored verbatim from OpenWrt: not ours to lint
 SHELLCHECK_EXCLUDE := -path ./.git -o -path ./scripts/ipkg-make-index.sh -o -path ./.cache -o -path ./output -o -path ./releases
@@ -173,7 +205,7 @@ lint.fix: ## Run golangci-lint with --fix
 .PHONY: lint.shellcheck
 lint.shellcheck: ## Run shellcheck on the repo's shell scripts
 	find . \( $(SHELLCHECK_EXCLUDE) \) -prune -o -type f -name '*.sh' \
-		-exec shellcheck --format=gcc -s bash {} +
+		-exec shellcheck --format=gcc {} +
 
 .PHONY: lint.pre-commit
 lint.pre-commit: ## Run the pre-commit hooks on every file
@@ -197,15 +229,10 @@ go.format: ## Format the source code (golines, gofumpt, goimports, gci)
 ##@ Feed Targets
 
 
-# config the feed commands run with (override per invocation or in local.mk).
-# The repo-local config.yaml is a copy of ~/.config/openwrt-feed-builder/config.yaml
-# (dotfiles renders it from its private toml), refreshed whenever that one is
-# newer: the tool resolves ./paths from the config's directory and `make
-# deploy` ships the copy to the build host, so it has to sit here. Edit the
-# dotfiles template, not the copy. Without the XDG file a hand-kept
-# config.yaml works as before
+# Keep a checkout copy for relative paths and remote builds. Make refreshes it
+# when the XDG file is newer. Without it, the checkout can supply config.yaml.
 FEED_CONFIG ?= config.yaml
-FEED_CONFIG_SRC ?= $(XDG_CONFIG_HOME)/openwrt-feed-builder/config.yaml
+FEED_CONFIG_SRC ?= $(XDG_FEED_BUILDER)/config.yaml
 FEED_CONFIG_DEP := $(if $(wildcard $(FEED_CONFIG_SRC)),config.yaml)
 
 config.yaml: $(FEED_CONFIG_SRC)
@@ -256,16 +283,15 @@ DEPLOY_DEST ?=
 # builds an UNSIGNED tree, `make fetch` pulls it here and `sign` signs it
 DEPLOY_EXCLUDES := .git .claude .idea .DS_Store /openwrt-feed-builder /feedbuilder \
 	/.cache /releases '/releases.*' /output '/output.*' /keys \
-	'sdk-test-*' '*.log'
-# host-only state that must survive even an exclude-list mistake: rsync 'P'
-# filters forbid deletion regardless of --delete and exclude typos.
-# local.mk and config.yaml are deliberately NOT here: the laptop copies are
-# the source of truth and overwrite the host ones on deploy.
+	'sdk-test-*' '*.log' '.*.feedbuilder.lock'
+# Receiver-side protection keeps host state and missing configuration files
+# through --delete. Locally present configuration still updates the host.
 # releases is the feed tree of the layout before output/releases: it stays
 # here so a host that has not moved it yet loses nothing
-DEPLOY_PROTECT := .cache output releases keys
+DEPLOY_PROTECT := .cache output releases keys local.mk config.yaml
 
-DEPLOY_RSYNC = rsync -av --delete \
+# Synced profiles can change contents without changing size or mtime.
+DEPLOY_RSYNC = rsync -av --checksum --delete \
 	$(foreach e,$(DEPLOY_EXCLUDES),--exclude=$(e)) \
 	$(foreach p,$(DEPLOY_PROTECT),--filter='P /$(p)') \
 	./ "$(DEPLOY_DEST)/"
