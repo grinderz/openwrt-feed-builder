@@ -151,7 +151,7 @@ test.docker.alpine.%: ## Run make test.$* in the alpine (musl) golang image, e.g
 
 
 # pinned; `go run` fetches the exact version on demand
-GO_GOLANGCI_LINT_VERSION ?= 2.15.0
+GO_GOLANGCI_LINT_VERSION ?= 2.16.0
 GO_GOLANGCI_LINT_CMD ?= go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v$(GO_GOLANGCI_LINT_VERSION)
 GO_GOLANGCI_LINT_TIMEOUT ?= 10m
 PRE_COMMIT_VERSION ?= 4.7.0
