@@ -18,7 +18,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     env:
-      SHELLCHECK_VERSION: 0.11.0
+      SHELLCHECK_VERSION: 0.12.0
     steps:
       - uses: actions/checkout@v7
 
