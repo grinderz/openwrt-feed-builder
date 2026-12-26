@@ -176,14 +176,15 @@ func onlyMatch(only []string, typ, name string) bool {
 }
 
 // collectPackages resolves every configured source to concrete .ipk URLs and
-// fetches them (cached), returning the downloaded packages and how many sources
-// failed. A github source with a `tags:` list expands into one pass per tag.
+// fetches them (cached). Return the packages, total failed sources and the
+// SDK subset of failures so a full build can protect the previous tree.
+// A github source with a `tags:` list expands into one pass per tag.
 // Each source is best-effort: a failure (404, timeout, rate limit, bad config)
 // skips just that source, not the whole build. A non-empty `only` restricts
 // the build to sources whose type or name matches one of its glob patterns.
 func collectPackages(
 	ctx context.Context, cfg *Config, client *Client, cache *Cache, only []string,
-) ([]collectedPkg, int) {
+) ([]collectedPkg, int, int) {
 	archFilter, targetFilter := toSet(cfg.Architectures), toSet(cfg.Targets)
 
 	var (
@@ -194,6 +195,13 @@ func collectPackages(
 	failures := 0
 
 	for _, src := range cfg.Sources {
+		// Select SDK output only after grouping. Filtering earlier would
+		// refresh a separate cache and lose the update on the next build.
+		if src.strOr("type", "") == "sdk" && src.boolOr("enabled", true) {
+			sdkSrcs = append(sdkSrcs, src)
+			continue
+		}
+
 		if len(only) > 0 && !onlyMatch(only, src.strOr("type", ""), src.strOr("name", "")) {
 			sourceLinef(src.strOr("name", src.strOr("type", "")), "%s", Dim("skipped (--only)"))
 			continue
@@ -219,13 +227,6 @@ func collectPackages(
 				sourceLinef(name, "%d package(s) repacked", len(pkgs))
 				collected = append(collected, pkgs...)
 
-				continue
-			}
-
-			if src.strOr("type", "") == "sdk" {
-				// gathered and built after the loop: sdk sources sharing a
-				// buildroot and release/target batch into one container run
-				sdkSrcs = append(sdkSrcs, src)
 				continue
 			}
 
@@ -280,18 +281,12 @@ func collectPackages(
 		}
 	}
 
-	if len(sdkSrcs) > 0 {
-		pkgs, sdkFailures := sdkCollect(ctx, cfg, cache, sdkSrcs)
-		failures += sdkFailures
-
-		if len(pkgs) > 0 {
-			sourceLinef("sdk", "%d package(s) built from source", len(pkgs))
-		}
-
-		collected = append(collected, pkgs...)
+	pkgs, sdkFailures := sdkCollect(ctx, cfg, cache, sdkSrcs, only...)
+	if len(pkgs) > 0 {
+		sourceLinef("sdk", "%d package(s) built from source", len(pkgs))
 	}
 
-	return collected, failures
+	return append(collected, pkgs...), failures + sdkFailures, sdkFailures
 }
 
 // sourceRelease determines the point release a source is bound to: an explicit
@@ -853,6 +848,13 @@ func Sign(ctx context.Context, cfg *Config) error {
 	if !cfg.Sign.Enabled {
 		return fmt.Errorf("%w: sign.enabled is false in the config", errConfig)
 	}
+
+	outputLock, err := lockOutput(cfg.OutputDir)
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(outputLock)
+
 	// every feed dir under the output tree holds an index
 	leaves := indexLeaves(cfg.OutputDir)
 	if len(leaves) == 0 {
@@ -1241,7 +1243,7 @@ func Genkey(ctx context.Context, secret, public string) error {
 
 // IndexDiff regenerates every feed index twice — natively and with the
 // official ipkg-make-index.sh — and shows a unified diff per feed dir.
-// Nothing on disk is touched. Known, expected deviations of the script:
+// The feed tree is read-only. Known, expected deviations of the script:
 // control fields pass through unstripped (Source*, Maintainer), no MD5Sum,
 // kernel/libc packages skipped.
 func IndexDiff(ctx context.Context, cfg *Config, script string) error {

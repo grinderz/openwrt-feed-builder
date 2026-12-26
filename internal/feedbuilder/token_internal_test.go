@@ -2,7 +2,6 @@ package feedbuilder
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,7 +17,7 @@ func fakeGH(t *testing.T, body string) {
 		"[ \"$1 $2 $3 $4\" = \"auth token --hostname github.com\" ] || exit 2\n" +
 		body
 
-	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), execPerm); err != nil {
+	if err := writeFile(filepath.Join(dir, "gh"), []byte(script), execPerm); err != nil {
 		t.Fatal(err)
 	}
 

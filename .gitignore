@@ -4,6 +4,7 @@
 /output.building
 /output.old
 /.cache
+.*.feedbuilder.lock
 /releases
 /releases.building
 /releases.old

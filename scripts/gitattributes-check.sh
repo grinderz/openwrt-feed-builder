@@ -140,7 +140,7 @@ Usage: ${0##*/}
 Options:
   --disable-color        Disable color
 
-  --git-dir <DIR>        Git directory
+  --git-dir <DIR>        Working tree root or its .git entry
                          Default: $GIT_DIR
 
   --help                 Show this help message and exit
@@ -179,6 +179,8 @@ parse_args() {
                 # Append .git if not present
                 [ "$(basename "$_git_dir")" = ".git" ] || _git_dir="$_git_dir/.git"
                 GIT_DIR=$_git_dir
+                # A hook in the calling repository may have exported its own index.
+                unset GIT_INDEX_FILE
                 shift
                 shift
                 ;;
@@ -218,12 +220,23 @@ parse_args() {
 verify_system() {
     assert_cmd git
 
-    [ -d "$GIT_DIR" ] || ERROR "Git directory '$GIT_DIR' does not exists"
+    # A linked worktree has a .git file that points to its Git directory.
+    [ -d "$GIT_DIR" ] || [ -f "$GIT_DIR" ] || ERROR "Missing Git directory or file '$GIT_DIR'"
 }
 
 # Verify gitattributes
 verify_gitattributes() {
-    _missing_attributes=$(git "--git-dir=$GIT_DIR" ls-files | git "--git-dir=$GIT_DIR" check-attr --all --stdin | grep 'text: auto' || printf '\n')
+    # --git-dir alone reads attributes from the caller's directory. Start
+    # at the selected root so ls-files also includes files outside any subdir.
+    _root=$(dirname -- "$GIT_DIR")
+    CDPATH='' cd -P -- "$_root"
+    export GIT_DIR=.git GIT_WORK_TREE=.
+
+    # Keep both Git statuses visible even in sh without pipefail. Git quotes
+    # unusual names for check-attr --stdin and accepts an empty list.
+    _files=$(git ls-files)
+    _attributes=$(printf '%s' "$_files" | git check-attr --stdin text)
+    _missing_attributes=$(printf '%s\n' "$_attributes" | sed -n -e '/: text: auto$/p' -e '/: text: unspecified$/p')
 
     if [ -n "$_missing_attributes" ]; then
         ERROR ".gitattributes rule missing for the following files:\n$_missing_attributes"

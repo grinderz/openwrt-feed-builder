@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+# Local service names, loopback and documentation addresses remain valid.
+[[rules]]
+id = "private-network-url"
+description = "Put private network URLs in the host configuration"
+regex = '''(?i)\b(?:https?|sftp|ftp|ssh)://(?:[^/@\s]+@)?(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2}\b'''

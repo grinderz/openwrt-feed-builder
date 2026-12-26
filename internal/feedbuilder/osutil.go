@@ -22,7 +22,7 @@ const (
 )
 
 // command runs one of the external tools the builder drives (usign, apk,
-// make, upx, docker via the buildroot, sh for key commands). Their names and
+// upx, docker, sh for key commands). Their names and
 // arguments come from the builder or the user's own config by design.
 func command(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, name, args...)

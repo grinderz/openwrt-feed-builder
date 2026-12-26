@@ -120,37 +120,40 @@ func (c *Client) fetchText(ctx context.Context, url string) (string, error) {
 	return string(b), err
 }
 
-// fetchToFile GETs url and streams the body straight to dest (via a temp file
-// renamed into place), erroring on non-2xx. Package downloads can be large;
-// they never need to sit in memory whole.
-func (c *Client) fetchToFile(ctx context.Context, url, dest string) error {
-	resp, err := c.do(ctx, url, nil)
+// fetchToFile streams the download to a sibling file. A failed refresh must
+// leave the previous cache entry intact, even if the transfer completed.
+func (c *Client) fetchToFile(ctx context.Context, file remoteFile, dest string) error {
+	resp, err := c.do(ctx, file.url, nil)
 	if err != nil {
 		return err
 	}
 	defer closeQuietly(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("GET %s: %w %d", url, errHTTPStatus, resp.StatusCode)
+		return fmt.Errorf("GET %s: %w %d", file.url, errHTTPStatus, resp.StatusCode)
 	}
 
-	tmp := dest + ".tmp"
-
-	out, err := os.Create(tmp)
+	out, err := os.CreateTemp(filepath.Dir(dest), filepath.Base(dest)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create: %w", err)
 	}
 
+	tmp := out.Name()
+	defer func() { _ = os.Remove(tmp) }()
+
 	if _, err := io.Copy(out, resp.Body); err != nil {
 		closeQuietly(out)
-		removeQuietly(tmp)
-
 		return fmt.Errorf("copy: %w", err)
 	}
 
 	if err := out.Close(); err != nil {
-		removeQuietly(tmp)
 		return fmt.Errorf("close: %w", err)
+	}
+
+	if mismatch, err := cachedMismatch(tmp, file); err != nil {
+		return err
+	} else if mismatch != "" {
+		return fmt.Errorf("%w: %s does not match the source's metadata: %s", errDownload, file.url, mismatch)
 	}
 
 	if err := os.Rename(tmp, dest); err != nil {
@@ -187,13 +190,13 @@ func (c *Cache) mark(path string) {
 // Cache entries gc may remove. Only names the builder itself creates are
 // touched, so a cache_dir pointing somewhere unexpected loses nothing else.
 var (
-	gcDownloadRE = regexp.MustCompile(`^[0-9a-f]{40}\.ipk(\.tmp)?$`) // <sha1(url)>.ipk
-	gcBuiltRE    = regexp.MustCompile(`\.(ipk|apk)(\.tmp)?$`)        // built/<pkg>_<ver>_<arch>.*
-	gcUpxRE      = regexp.MustCompile(`^[0-9a-f]{64}(\.work)?$`)     // upx/<sha256>
+	gcDownloadRE = regexp.MustCompile(`^[0-9a-f]{40}\.ipk(\.tmp(-[0-9]+)?)?$`) // download or leftover temp file
+	gcBuiltRE    = regexp.MustCompile(`\.(ipk|apk)(\.tmp)?$`)                  // built/<pkg>_<ver>_<arch>.*
+	gcUpxRE      = regexp.MustCompile(`^[0-9a-f]{64}(\.work)?$`)               // upx/<sha256>
 )
 
 // sdkCacheDepth is how deep an sdk build dir sits under <cache>/sdk:
-// <source>/<builder>/<release>/<target>-<subtarget>.
+// batch/<settings hash>/<release>/<target>-<subtarget>.
 const sdkCacheDepth = 4
 
 // gc removes every cache entry this run did not use: downloads of URLs no
@@ -248,14 +251,16 @@ func (c *Cache) gc() (int, int64, error) {
 
 	var stale []string
 
-	_ = filepath.WalkDir(sdkRoot, func(path string, d os.DirEntry, err error) error { // no sdk/: nothing to do
-		if err != nil || !d.IsDir() || path == sdkRoot {
+	_ = filepath.WalkDir(sdkRoot, func(path string, entry os.DirEntry, err error) error { // no sdk/: nothing to do
+		if err != nil || !entry.IsDir() || path == sdkRoot {
 			return nil //nolint:nilerr // unreadable entries are left alone
 		}
 
 		rel, _ := filepath.Rel(sdkRoot, path)
 		if strings.Count(rel, string(filepath.Separator)) == sdkCacheDepth-1 {
-			if !c.used[path] {
+			// A concurrent refresh owns its staging directory, including
+			// the container ID it needs for cleanup.
+			if !strings.HasPrefix(entry.Name(), sdkStagePrefix) && !c.used[path] {
 				stale = append(stale, path)
 			}
 
@@ -322,15 +327,8 @@ func (c *Cache) get(ctx context.Context, file remoteFile) (string, error) {
 		}
 	}
 
-	if err := c.client.fetchToFile(ctx, file.url, path); err != nil {
+	if err := c.client.fetchToFile(ctx, file, path); err != nil {
 		return "", err
-	}
-
-	if mismatch, err := cachedMismatch(path, file); err != nil {
-		return "", err
-	} else if mismatch != "" {
-		removeQuietly(path)
-		return "", fmt.Errorf("%w: %s does not match the source's metadata: %s", errDownload, file.url, mismatch)
 	}
 
 	return path, nil

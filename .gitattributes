@@ -37,6 +37,7 @@ go.sum     text eol=lf
 .gitattributes          text
 .gitignore              text
 .golangci.yml           text
+.gitleaks.toml          text
 .pre-commit-config.yaml text
 Makefile                text
 *.mk                    text
