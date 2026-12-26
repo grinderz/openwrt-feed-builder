@@ -1,6 +1,6 @@
 github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
-github.com/grinderz/go-libs v0.0.0-20261222215424-a175e85c9f2c h1:qVPvdGauTYo8mAYG5xK/bCjSG2/vgQJ9OjgTqRuptnA=
-github.com/grinderz/go-libs v0.0.0-20261222215424-a175e85c9f2c/go.mod h1:hGD0h40n9zzUCYzNDYTbrT58kHJp+mGZboA8lEa0BTA=
+github.com/grinderz/go-libs v0.0.0-20261226092649-34377fbb7634 h1:uJCbn+dWDp8S0zYZqPOdeJcoqkYxmP4wvuz6dqJ8Xpg=
+github.com/grinderz/go-libs v0.0.0-20261226092649-34377fbb7634/go.mod h1:hGD0h40n9zzUCYzNDYTbrT58kHJp+mGZboA8lEa0BTA=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
 github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=
