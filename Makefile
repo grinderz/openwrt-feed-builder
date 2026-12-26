@@ -74,7 +74,7 @@ GO_TEST_TAGS_FLAG = $(if $(strip $(GO_TEST_TAGS)),-tags=$(subst $(go-space),$(go
 # fakeroot / shellcheck skip themselves; alpine: the musl build.
 GO_DOCKER_GO_VERSION ?= $(shell sed -n 's/^go \([0-9.]*\)$$/\1/p' go.mod)
 GO_DOCKER_DEBIAN_VERSION ?= trixie
-GO_DOCKER_ALPINE_VERSION ?= 3.24
+GO_DOCKER_ALPINE_VERSION ?= 3.25
 GO_DOCKER_IMAGE ?= golang:$(GO_DOCKER_GO_VERSION)-$(GO_DOCKER_DEBIAN_VERSION)
 GO_DOCKER_ALPINE_IMAGE ?= golang:$(GO_DOCKER_GO_VERSION)-alpine$(GO_DOCKER_ALPINE_VERSION)
 # -race needs cgo: the alpine image lacks make and gcc; its apk-tools v3 and
